@@ -1,0 +1,52 @@
+#!/bin/bash
+# Example lidmon hook for bspwm: desktops 1-4 on the internal panel and 5-8 on the
+# external when extended; all of them on whichever monitor is left otherwise.
+# Usage: lidmon watch --hook /path/to/bspwm-hook
+mode=$1 int=$2 ext=$3
+INTERNAL_DESKTOPS="1 2 3 4"
+EXTERNAL_DESKTOPS="5 6 7 8"
+
+# bspwm picks up xrandr changes asynchronously: wait until its monitors match
+case $mode in
+extend) want="$int $ext" ;; external) want=$ext ;; internal) want=$int ;;
+esac
+want=$(tr ' ' '\n' <<<"$want" | sort)
+for _ in $(seq 20); do [ "$(bspc query -M --names | sort)" = "$want" ] && break; sleep 0.1; done
+
+# Move desktops "$@" to monitor $1, creating missing ones; windows go with them
+place() {
+	local mon=$1 d
+	shift
+	for d in "$@"; do
+		if bspc query -D -d "$d" >/dev/null 2>&1; then
+			bspc desktop "$d" -m "$mon" 2>/dev/null   # fails harmlessly if already there
+		else
+			bspc monitor "$mon" -a "$d"
+		fi
+	done
+	bspc monitor "$mon" -o "$@"
+}
+
+case $mode in
+extend) place "$ext" $EXTERNAL_DESKTOPS; place "$int" $INTERNAL_DESKTOPS ;;
+external) place "$ext" $INTERNAL_DESKTOPS $EXTERNAL_DESKTOPS ;;
+internal) place "$int" $INTERNAL_DESKTOPS $EXTERNAL_DESKTOPS ;;
+esac
+
+# Remove bspwm's default "Desktop" (added to new monitors) and other strays
+keep=$(tr ' ' '|' <<<"$INTERNAL_DESKTOPS $EXTERNAL_DESKTOPS")
+bspc query -D --names | grep -vxE "$keep" | while read -r d; do bspc desktop "$d" -r; done
+
+# After a monitor is removed, bspwm can leave the active desktop's windows unmapped:
+# re-show each monitor's active desktop via another one (-a is refused on the focused monitor)
+focused=$(bspc query -M -m focused --names)
+for m in $(bspc query -M --names); do
+	cur=$(bspc query -D -m "$m" -d .active --names)
+	other=$(bspc query -D -m "$m" --names | grep -vxF "$cur" | head -n1)
+	[ -n "$other" ] || continue
+	if [ "$m" = "$focused" ]; then op=-f; else op=-a; fi
+	bspc desktop "$other" $op && bspc desktop "$cur" $op
+done
+
+# Restart bars etc. detached, so they survive lidmon being restarted:
+# setsid -f ~/.config/polybar/launch.sh >/dev/null 2>&1

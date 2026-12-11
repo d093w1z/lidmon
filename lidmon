@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# lidmon: laptop lid + external monitor handling for X11, like Windows does it.
+#   lid open,   external connected -> extend (both on, external primary)
+#   lid closed, external connected -> external only (internal off)
+#   no external                    -> internal only
+# https://github.com/d093w1z/lidmon
+set -u
+
+usage() {
+	cat <<EOF
+Usage: lidmon [options] apply|watch|status
+
+  apply    set the layout for the current lid/monitor state, then exit
+  watch    apply now, then again on every lid switch or monitor hotplug
+  status   print lid state, outputs and the mode apply would pick
+
+Options:
+  -i, --internal OUTPUT   internal panel (default: first connected eDP*/LVDS*/DSI*)
+  -p, --position POS      external relative to internal in extend mode:
+                          left-of | right-of | above | below (default: right-of)
+  -H, --hook CMD          run after every apply as: CMD MODE INTERNAL EXTERNAL
+                          (MODE is extend|external|internal; EXTERNAL may be empty)
+  -h, --help
+EOF
+}
+
+internal="" position="right-of" hook=""
+args=("$@")
+while [ $# -gt 0 ]; do
+	case $1 in
+	-i | --internal) internal=$2; shift ;;
+	-p | --position) position=$2; shift ;;
+	-H | --hook) hook=$2; shift ;;
+	-h | --help) usage; exit 0 ;;
+	apply | watch | status) cmd=$1 ;;
+	*) usage >&2; exit 2 ;;
+	esac
+	shift
+done
+[ -n "${cmd:-}" ] || { usage >&2; exit 2; }
+case $position in left-of | right-of | above | below) ;; *) echo "lidmon: bad --position: $position" >&2; exit 2 ;; esac
+
+run_dir=${XDG_RUNTIME_DIR:-/tmp}
+id=lidmon-$UID-${DISPLAY//[^A-Za-z0-9]/_}
+
+lid_closed() {
+	# No lid (desktop, or no ACPI button driver) counts as open
+	grep -qs closed /proc/acpi/button/lid/*/state
+}
+
+# Sets: int ext mode, and xr (xrandr output, queried once: probing is slow)
+detect() {
+	xr=$(xrandr --query) || exit 1
+	int=$internal
+	[ -n "$int" ] || int=$(awk '/ connected/ && $1 ~ /^(eDP|LVDS|DSI)/ {print $1; exit}' <<<"$xr")
+	ext=$(awk -v i="$int" '/ connected/ && $1 != i {print $1; exit}' <<<"$xr")
+	if [ -z "$ext" ]; then mode=internal
+	elif lid_closed; then mode=external
+	else mode=extend
+	fi
+}
+
+apply() {
+	exec 8>"$run_dir/$id.lock"
+	flock 8   # serialize with other apply runs
+	detect
+	echo "$(date '+%F %T') $mode (internal: ${int:-none}, external: ${ext:-none})"
+
+	# Outputs that are gone but still have a mode: turn them off
+	local o off=()
+	for o in $(awk '/ disconnected (primary )?[0-9]/ {print $1}' <<<"$xr"); do off+=(--output "$o" --off); done
+
+	local try
+	for try in 1 2 3; do
+		case $mode in
+		extend) xrandr "${off[@]}" --output "$int" --auto --output "$ext" --auto --primary "--$position" "$int" ;;
+		external) xrandr "${off[@]}" --output "$ext" --auto --primary --pos 0x0 --output "$int" --off ;;
+		internal) [ -z "$int" ] || xrandr "${off[@]}" --output "$int" --auto --primary ;;
+		esac && break
+		# A monitor that is still coming up (e.g. a USB display after resume) can reject the mode,
+		# while X keeps it as configured; turn it off so the retry really sets it again
+		echo "lidmon: xrandr failed ($mode, try $try), retrying" >&2
+		sleep 1
+		[ -n "$ext" ] && xrandr --output "$ext" --off
+	done
+
+	[ -n "$hook" ] && "$hook" "$mode" "$int" "$ext" 8>&-   # hook children must not hold the lock
+	exec 8>&-
+}
+
+watch() {
+	# Own process group, so stopping lidmon also stops udevadm/libinput
+	if [ "$(ps -o pgid= $$ | tr -d ' ')" != $$ ]; then exec setsid -w "$0" "${args[@]}"; fi
+
+	# Replace a running instance (e.g. on WM restart, with new options)
+	local pidf="$run_dir/$id.pid" old
+	old=$(cat "$pidf" 2>/dev/null)
+	if [ -n "$old" ] && [ "$old" != $$ ] && kill -0 "$old" 2>/dev/null; then
+		kill -- "-$old" 2>/dev/null
+		for _ in $(seq 20); do kill -0 "$old" 2>/dev/null || break; sleep 0.1; done
+	fi
+	echo $$ >"$pidf"
+	trap 'trap - EXIT TERM INT; rm -f "$pidf"; exec 2>/dev/null; kill -- -$$' EXIT TERM INT
+
+	local lid_dev
+	lid_dev=$(awk '/^N: Name="Lid Switch"/ {f=1} f && /^H:/ {match($0, /event[0-9]+/); print "/dev/input/" substr($0, RSTART, RLENGTH); exit}' /proc/bus/input/devices)
+	[ -n "$lid_dev" ] && [ ! -r "$lid_dev" ] && echo "lidmon: can't read $lid_dev (add yourself to the 'input' group); lid changes are ignored" >&2
+
+	apply
+	# When stopped, bash reports the killed pipeline on its own stderr: keep that out of logs
+	exec 3>&2 2>/dev/null
+	{
+		stdbuf -oL udevadm monitor --udev --subsystem-match=drm &
+		[ -r "${lid_dev:-}" ] && stdbuf -oL libinput debug-events --device "$lid_dev" &
+		wait
+	} 2>&3 | while read -r line; do
+		case $line in *" change "* | *SWITCH_TOGGLE*) ;; *) continue ;; esac
+		while read -r -t 1 _; do :; done   # hotplugs come in bursts: wait until quiet for 1s
+		apply
+	done 2>&3
+}
+
+case $cmd in
+apply) apply ;;
+watch) watch ;;
+status)
+	detect
+	lid_closed && lid=closed || lid=open
+	printf 'lid:      %s\ninternal: %s\nexternal: %s\nmode:     %s\n' "$lid" "${int:-none}" "${ext:-none}" "$mode"
+	;;
+esac
