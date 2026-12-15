@@ -68,6 +68,23 @@ sudo systemctl reload systemd-logind
 
 `lock` needs a locker that follows logind's lock signal (e.g. `xss-lock`); use `ignore` if you don't want it to lock.
 
+## Login screen (LightDM)
+
+The login screen runs on its own X server, where `lidmon watch` isn't running yet. Some external monitors (USB display adapters in particular) stay off there, so with the lid closed you get no picture at boot or after signing out. Have LightDM apply the layout before it shows the greeter:
+
+```sh
+sudo install -Dm755 lidmon/lidmon /usr/local/bin/lidmon
+sudo mkdir -p /etc/lightdm/lightdm.conf.d
+sudo tee /etc/lightdm/lightdm.conf.d/20-lidmon.conf <<'EOF'
+[Seat:*]
+display-setup-script=sh -c 'XDG_RUNTIME_DIR=/run timeout 15 /usr/local/bin/lidmon apply; exit 0'
+EOF
+```
+
+- The script runs as root: use a root-owned copy, not one in your home directory, and re-install it when you update lidmon.
+- Keep the `exit 0`: LightDM stops the display if the script fails.
+- It runs once per login screen, so lid or monitor changes made there only take effect after you log in.
+
 ## Conflicts
 
 Don't run another tool that also rearranges outputs on hotplug, or they will fight. autorandr's packaged udev rule does this; disable it with `sudo systemctl mask autorandr.service`.
